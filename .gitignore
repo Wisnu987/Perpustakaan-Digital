@@ -1,0 +1,12 @@
+# Agent & local tooling artifacts
+.agents/
+graphify-out/
+
+# Environment & secrets
+.env
+.env.*
+
+# OS / editor / logs
+.DS_Store
+Thumbs.db
+*.log

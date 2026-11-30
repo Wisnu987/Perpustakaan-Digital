@@ -11,21 +11,27 @@ const state = {
     auth: null, // { role: 'staf' | 'anggota', user: {...} }
     categories: [],
     loansCache: [],
-    stafCache: []
+    loansAllCache: null,
+    returnsCache: null,
+    stafCache: [],
+    finesCache: null,
+    availableCopiesCache: [],
+    selectedLoanCopies: new Map()
 };
 
 const SESSION_KEY = 'smartlib_dramaga_session_v1';
 
 const TAB_TITLES = {
-    circulation: 'Sirkulasi Peminjaman & Pengembalian',
-    catalog: 'Katalog Buku, Kategori & Inventaris',
-    members: 'Keanggotaan & Struktur Staf',
-    fines: 'Rekapitulasi Sanksi & Denda',
-    reports: 'SQL Mission Objectives & Laporan'
+    circulation: 'Perpustakaan / Sirkulasi',
+    catalog: 'Perpustakaan / Katalog',
+    members: 'Perpustakaan / Anggota & Staf',
+    fines: 'Perpustakaan / Sanksi & Denda',
+    reports: 'Perpustakaan / Query'
 };
 
 let lastFocusedBeforeModal = null;
 let lastFocusedBeforeDrawer = null;
+let activeConfirmResolve = null;
 
 // ==================== HELPERS ====================
 function $(id) {
@@ -61,7 +67,7 @@ function createToastIcon(type) {
     svg.setAttribute('viewBox', '0 0 24 24');
     svg.setAttribute('fill', 'none');
     svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-width', '1.5');
     svg.setAttribute('stroke-linecap', 'round');
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
@@ -198,6 +204,11 @@ function applyTheme(theme) {
 }
 
 function openModal(title, html) {
+    if (activeConfirmResolve) {
+        const prevResolve = activeConfirmResolve;
+        activeConfirmResolve = null;
+        prevResolve(false);
+    }
     lastFocusedBeforeModal = document.activeElement;
     $('modal-title').textContent = title;
     $('modal-body').innerHTML = html;
@@ -210,13 +221,44 @@ function openModal(title, html) {
 
 function closeModal() {
     const modal = $('app-modal');
-    if (modal.classList.contains('hidden')) return;
-    modal.classList.add('hidden');
-    $('modal-body').innerHTML = '';
-    if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function') {
-        lastFocusedBeforeModal.focus();
+    if (!modal.classList.contains('hidden')) {
+        modal.classList.add('hidden');
+        $('modal-body').innerHTML = '';
+        if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function') {
+            lastFocusedBeforeModal.focus();
+        }
+        lastFocusedBeforeModal = null;
     }
-    lastFocusedBeforeModal = null;
+    if (activeConfirmResolve) {
+        const resolve = activeConfirmResolve;
+        activeConfirmResolve = null;
+        resolve(false);
+    }
+}
+
+function confirmAction({ title, message, confirmLabel = 'Hapus' }) {
+    if (activeConfirmResolve) {
+        const prevResolve = activeConfirmResolve;
+        activeConfirmResolve = null;
+        prevResolve(false);
+    }
+    return new Promise((resolve) => {
+        openModal(title, `
+            <p class="confirm-message">${escapeHtml(message)}</p>
+            <div class="modal-actions">
+                <button type="button" class="btn" id="btn-confirm-cancel">Batal</button>
+                <button type="button" class="btn btn-danger" id="btn-confirm-ok">${escapeHtml(confirmLabel)}</button>
+            </div>
+        `);
+        activeConfirmResolve = resolve;
+        $('btn-confirm-cancel').onclick = () => closeModal();
+        $('btn-confirm-ok').onclick = () => {
+            const res = activeConfirmResolve;
+            activeConfirmResolve = null;
+            closeModal();
+            if (res) res(true);
+        };
+    });
 }
 
 function openDrawer(title, subtitle, html) {
@@ -252,72 +294,106 @@ function loadSession() {
             sessionStorage.removeItem(SESSION_KEY);
             return;
         }
+        const hasValidToken = typeof parsed.token === 'string' && parsed.token.length >= 32;
+        const notExpired = parsed.expires_at && new Date(parsed.expires_at) > new Date();
         if (
+            hasValidToken &&
+            notExpired &&
             parsed.role === 'staf' &&
             parsed.user &&
             typeof parsed.user.id_staf === 'string' &&
             typeof parsed.user.username === 'string'
         ) {
             state.auth = parsed;
+            window.SmartDB.setSession(parsed.token, 'staf');
         } else if (
+            hasValidToken &&
+            notExpired &&
             parsed.role === 'anggota' &&
             parsed.user &&
             typeof parsed.user.id_anggota === 'string' &&
             typeof parsed.user.nama === 'string'
         ) {
             state.auth = parsed;
+            window.SmartDB.setSession(parsed.token, 'anggota');
         } else {
             sessionStorage.removeItem(SESSION_KEY);
         }
     } catch (_) {
         state.auth = null;
+        window.SmartDB.setSession(null, null);
         sessionStorage.removeItem(SESSION_KEY);
     }
 }
 
 function saveSession(authObj) {
     state.auth = authObj;
-    if (authObj) sessionStorage.setItem(SESSION_KEY, JSON.stringify(authObj));
-    else sessionStorage.removeItem(SESSION_KEY);
+    state.finesCache = null;
+    state.loansAllCache = null;
+    state.returnsCache = null;
+    state.loansCache = [];
+    if (authObj) {
+        window.SmartDB.setSession(authObj.token, authObj.role);
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify(authObj));
+    } else {
+        window.SmartDB.setSession(null, null);
+        sessionStorage.removeItem(SESSION_KEY);
+    }
 }
 
 function syncRoleUI() {
     const staffMode = isStaff();
     const headMode = isHeadLibrarian();
+    const authed = staffMode || isMember();
 
     $('staff-circulation-forms').classList.toggle('hidden', !staffMode);
     $('staff-catalog-actions').classList.toggle('hidden', !staffMode);
     $('staff-member-actions').classList.toggle('hidden', !staffMode);
     $('btn-open-add-staf').classList.toggle('hidden', !headMode);
 
+    $('circ-guest-lock').classList.toggle('hidden', authed);
+    $('members-guest-lock').classList.toggle('hidden', authed);
+    $('fines-guest-lock').classList.toggle('hidden', authed);
+    if (!authed) {
+        $('circ-toolbar').classList.add('hidden');
+        $('circ-loans-wrap').classList.add('hidden');
+        $('circ-returns-wrap').classList.add('hidden');
+        $('members-toolbar').classList.add('hidden');
+        $('members-table-wrap').classList.add('hidden');
+        $('staf-table-wrap').classList.add('hidden');
+        $('fines-toolbar').classList.add('hidden');
+        $('fines-table-wrap').classList.add('hidden');
+    }
+
     const roleBanner = $('role-info-banner');
     const mobileRoleLabel = $('auth-role-label-mobile');
+    const topbarLoginBtn = $('btn-open-login-mobile');
+    const sidebarLoginBtn = $('btn-open-login');
+    if (sidebarLoginBtn) sidebarLoginBtn.classList.toggle('hidden', !authed);
 
     if (staffMode) {
         const u = state.auth.user;
         const label = `${u.username} (${u.id_staf})`;
         $('auth-role-label').textContent = label;
+        if (topbarLoginBtn) topbarLoginBtn.className = 'btn btn-sm btn-soft-blue mobile-login-btn';
         if (mobileRoleLabel) mobileRoleLabel.textContent = u.username;
-        roleBanner.className = 'notice-box';
-        roleBanner.innerHTML = `Masuk sebagai <strong>${escapeHtml(u.jabatan)}</strong> (<code>${escapeHtml(u.id_staf)}</code>). ${headMode ? 'Anda memiliki akses penuh Kepala Perpustakaan termasuk manajemen Staf.' : 'Anda memiliki akses operasional petugas.'}`;
-        roleBanner.classList.remove('hidden');
+        roleBanner.className = 'notice-box hidden';
+        roleBanner.innerHTML = '';
     } else if (isMember()) {
         const m = state.auth.user;
         const label = `${m.nama} (${m.id_anggota})`;
         $('auth-role-label').textContent = label;
+        if (topbarLoginBtn) topbarLoginBtn.className = 'btn btn-sm btn-soft-blue mobile-login-btn';
         if (mobileRoleLabel) mobileRoleLabel.textContent = m.id_anggota;
         roleBanner.className = 'notice-box';
-        roleBanner.innerHTML = `Masuk sebagai <strong>${escapeHtml(m.tipe_anggota)}: ${escapeHtml(m.nama)}</strong> (Mode Query Anggota). Anda dapat menelusuri katalog dan memantau peminjaman atau denda pribadi.`;
+        roleBanner.innerHTML = `Masuk sebagai <strong>${escapeHtml(m.tipe_anggota)}: ${escapeHtml(m.nama)}</strong>. Anda dapat menelusuri katalog dan memantau peminjaman atau denda pribadi.`;
         roleBanner.classList.remove('hidden');
     } else {
         $('auth-role-label').textContent = 'Mode Tamu • Login';
-        if (mobileRoleLabel) mobileRoleLabel.textContent = 'Login';
-        roleBanner.className = 'notice-box role-banner-row';
-        roleBanner.innerHTML = `
-            <span>Anda berada di <strong>Mode Tamu (Katalog Publik)</strong>. Data pribadi anggota dan transaksi dilindungi hingga Anda masuk.</span>
-            <button type="button" class="btn btn-sm btn-primary" data-action="open-login">Login Staf / Anggota</button>
-        `;
-        roleBanner.classList.remove('hidden');
+        if (topbarLoginBtn) topbarLoginBtn.className = 'btn btn-sm btn-primary';
+        if (mobileRoleLabel) mobileRoleLabel.textContent = 'Login Staf / Anggota';
+        roleBanner.className = 'notice-box hidden';
+        roleBanner.innerHTML = '';
     }
 }
 
@@ -338,42 +414,32 @@ function openLoginModal() {
         <form id="form-login-staf">
             <div class="field-group">
                 <label class="field-label" for="login-staf-user">Username Staf</label>
-                <input type="text" id="login-staf-user" class="input" placeholder="kepala_perpus / sirkulasi_1" required autocomplete="username" />
+                <input type="text" id="login-staf-user" class="input" placeholder="Masukkan username staf" required autocomplete="username" />
             </div>
             <div class="field-group">
                 <label class="field-label" for="login-staf-pass">Password</label>
                 <input type="password" id="login-staf-pass" class="input" placeholder="Password staf" required autocomplete="current-password" />
             </div>
-            <details class="demo-accordion u-mb-md">
-                <summary class="demo-summary">Isi Cepat Akun Demo (Evaluasi Basis Data)</summary>
-                <p class="demo-note">Mode demo akademik — jangan gunakan kredensial bawaan pada lingkungan produksi.</p>
-                <div class="quick-chips">
-                    <button type="button" class="chip-btn" data-action="demo-staf" data-id="kepala_perpus">kepala_perpus (Kepala)</button>
-                    <button type="button" class="chip-btn" data-action="demo-staf" data-id="sirkulasi_1">sirkulasi_1 (Sirkulasi)</button>
-                </div>
-            </details>
             <button type="submit" class="btn btn-primary u-full">Masuk sebagai Staf</button>
         </form>
 
         <form id="form-login-anggota" class="hidden">
             <div class="field-group">
-                <label class="field-label" for="login-anggota-id">ID Anggota / NISN / NIP</label>
-                <input type="text" id="login-anggota-id" class="input mono" placeholder="Misal: A001 atau 0081234567" required />
+                <label class="field-label" for="login-anggota-id">ID Anggota</label>
+                <input type="text" id="login-anggota-id" class="input mono" placeholder="Misal: A001" required maxlength="10" />
             </div>
-            <details class="demo-accordion u-mb-md">
-                <summary class="demo-summary">Isi Cepat Akun Anggota Demo</summary>
-                <div class="quick-chips">
-                    <button type="button" class="chip-btn" data-action="demo-anggota" data-id="A001">A001 • Rina Putri (Siswa)</button>
-                    <button type="button" class="chip-btn" data-action="demo-anggota" data-id="A006">A006 • Drs. Hendra (Guru)</button>
-                </div>
-            </details>
-            <button type="submit" class="btn btn-primary u-full">Masuk Mode Query Anggota</button>
+            <div class="field-group">
+                <label class="field-label" for="login-anggota-identitas">Verifikasi NISN (10 digit) / NIP (18 digit)</label>
+                <input type="password" id="login-anggota-identitas" class="input mono" placeholder="Masukkan NISN atau NIP Anda" required minlength="10" maxlength="18" pattern="[0-9]{10,18}" />
+            </div>
+            <button type="submit" class="btn btn-primary u-full">Masuk sebagai Anggota</button>
         </form>
     `);
 
     const btnLogout = $('btn-logout-now');
     if (btnLogout) {
-        btnLogout.onclick = () => {
+        btnLogout.onclick = async () => {
+            await window.SmartDB.logout();
             saveSession(null);
             closeModal();
             if (state.activeTab === 'circulation' || state.activeTab === 'members' || state.activeTab === 'fines') {
@@ -381,7 +447,7 @@ function openLoginModal() {
             } else {
                 refreshAll();
             }
-            showToast('Anda telah keluar.', 'info');
+            showToast('Anda telah keluar', 'info');
         };
     }
 
@@ -403,14 +469,14 @@ function openLoginModal() {
         e.preventDefault();
         withSubmitLock(formStaf, async () => {
             try {
-                const staf = await window.SmartDB.loginStaf(
+                const session = await window.SmartDB.loginStaf(
                     $('login-staf-user').value,
                     $('login-staf-pass').value
                 );
-                saveSession({ role: 'staf', user: staf });
+                saveSession({ role: 'staf', user: session.user, token: session.token, expires_at: session.expires_at });
                 closeModal();
                 await refreshAll();
-                showToast(`Selamat datang, ${staf.jabatan}!`, 'success');
+                showToast(`Selamat datang, ${session.user.jabatan}`, 'success');
             } catch (err) {
                 showToast(err.message, 'error');
             }
@@ -422,11 +488,14 @@ function openLoginModal() {
         e.preventDefault();
         withSubmitLock(formAnggota, async () => {
             try {
-                const anggota = await window.SmartDB.loginAnggota($('login-anggota-id').value);
-                saveSession({ role: 'anggota', user: anggota });
+                const session = await window.SmartDB.loginAnggota(
+                    $('login-anggota-id').value,
+                    $('login-anggota-identitas').value
+                );
+                saveSession({ role: 'anggota', user: session.user, token: session.token, expires_at: session.expires_at });
                 closeModal();
                 await refreshAll();
-                showToast(`Masuk sebagai ${anggota.nama}`, 'success');
+                showToast(`Masuk sebagai ${session.user.nama}`, 'success');
             } catch (err) {
                 showToast(err.message, 'error');
             }
@@ -496,71 +565,86 @@ async function refreshDashboardMetrics() {
 }
 
 // ==================== TAB 1: SIRKULASI ====================
-async function refreshCirculationView() {
-    await refreshDashboardMetrics();
+function renderLoansTable() {
+    if (!isStaff() && !isMember()) return;
 
-    if (!isStaff() && !isMember()) {
-        $('circ-loans-wrap').classList.add('hidden');
-        $('circ-returns-wrap').classList.add('hidden');
-        $('circ-guest-lock').classList.remove('hidden');
-        return;
-    }
-
-    $('circ-guest-lock').classList.add('hidden');
-    $('circ-loans-wrap').classList.toggle('hidden', state.circSubtab !== 'LOANS');
-    $('circ-returns-wrap').classList.toggle('hidden', state.circSubtab !== 'RETURNS');
-
-    const scopedMemberId = isMember() ? state.auth.user.id_anggota : null;
-    const loans = await window.SmartDB.getPeminjamanList({
-        status: state.loanFilter,
-        search: $('circ-search-input').value,
-        idAnggota: scopedMemberId
+    const allLoans = Array.isArray(state.loansAllCache) ? state.loansAllCache : [];
+    const q = ($('circ-search-input')?.value || '').trim().toLowerCase();
+    const loans = allLoans.filter((l) => {
+        if (state.loanFilter === 'AKTIF' && l.status_peminjaman === 'Selesai') return false;
+        if (state.loanFilter === 'Selesai' && l.status_peminjaman !== 'Selesai') return false;
+        if (q) {
+            const matched = [l.id_peminjaman, l.id_anggota, l.anggota?.nama]
+                .some((v) => String(v || '').toLowerCase().includes(q));
+            if (!matched) return false;
+        }
+        return true;
     });
+
     state.loansCache = loans;
+    const loansCountEl = $('circ-loans-count');
+    if (loansCountEl && state.circSubtab === 'LOANS') {
+        loansCountEl.textContent = `${loans.length} transaksi`;
+    }
 
     const tbody = $('circ-loans-tbody');
     if (loans.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="u-center u-muted">Belum ada data peminjaman pada filter ini.</td></tr>';
-    } else {
-        const today = window.DateUtil.todayLocalISO();
-        tbody.innerHTML = loans.map((l) => {
-            const isOverdue = l.status_peminjaman !== 'Selesai' && l.tgl_jatuh_tempo < today;
-            const statusText = l.status_peminjaman === 'Dipinjam' && isOverdue ? 'Terlambat' : l.status_peminjaman;
-            const actionBtn = isStaff() && l.status_peminjaman !== 'Selesai'
-                ? `<button type="button" class="btn btn-sm btn-soft-blue" data-action="select-loan" data-id="${escapeHtml(l.id_peminjaman)}">Proses Kembali</button>`
-                : (l.pengembalian ? `<span class="mono cell-sub">Kembali: ${escapeHtml(l.pengembalian.tgl_kembali)}</span>` : '—');
-
-            return `
-                <tr>
-                    <td class="mono u-bold">${escapeHtml(l.id_peminjaman)}</td>
-                    <td><strong>${escapeHtml(l.anggota?.nama || '—')}</strong><div class="mono cell-sub">${escapeHtml(l.id_anggota)}</div></td>
-                    <td class="mono">${escapeHtml(l.tgl_pinjam)}</td>
-                    <td class="mono">${escapeHtml(l.tgl_jatuh_tempo)}</td>
-                    <td>${escapeHtml(l.staf?.username || l.id_staf)}</td>
-                    <td>${statusBadge(statusText)}</td>
-                    <td>${actionBtn}</td>
-                </tr>
-            `;
-        }).join('');
+        tbody.innerHTML = '<tr><td colspan="7" class="u-center u-muted">Belum ada data peminjaman pada filter ini</td></tr>';
+        return;
     }
 
-    if (state.circSubtab === 'RETURNS') {
-        await refreshReturnsTable();
-    }
-    if (isStaff()) {
-        await loadCirculationFormOptions();
-    }
+    const today = window.DateUtil.todayLocalISO();
+    tbody.innerHTML = loans.map((l) => {
+        const isOverdue = l.status_peminjaman !== 'Selesai' && l.tgl_jatuh_tempo < today;
+        const statusText = l.status_peminjaman === 'Dipinjam' && isOverdue ? 'Terlambat' : l.status_peminjaman;
+        const actionBtn = isStaff() && l.status_peminjaman !== 'Selesai'
+            ? `<button type="button" class="btn btn-sm" data-action="select-loan" data-id="${escapeHtml(l.id_peminjaman)}">Proses Kembali</button>`
+            : (l.pengembalian ? `<span class="mono cell-sub">Kembali: ${escapeHtml(l.pengembalian.tgl_kembali)}</span>` : '—');
+
+        return `
+            <tr>
+                <td class="mono u-bold">${escapeHtml(l.id_peminjaman)}</td>
+                <td><strong>${escapeHtml(l.anggota?.nama || '—')}</strong><div class="mono cell-sub">${escapeHtml(l.id_anggota)}</div></td>
+                <td class="mono">${escapeHtml(l.tgl_pinjam)}</td>
+                <td class="mono">${escapeHtml(l.tgl_jatuh_tempo)}</td>
+                <td>${escapeHtml(l.staf?.username || l.id_staf)}</td>
+                <td>${statusBadge(statusText)}</td>
+                <td class="act-col">${actionBtn}</td>
+            </tr>
+        `;
+    }).join('');
 }
 
-async function refreshReturnsTable() {
-    const returns = await window.SmartDB.getPengembalianList();
-    const filtered = isMember()
-        ? returns.filter((r) => r.peminjaman?.id_anggota === state.auth.user.id_anggota)
-        : returns;
+function syncCirculationSubtabUI() {
+    $('circ-toolbar').classList.remove('hidden');
+    $('circ-loans-wrap').classList.toggle('hidden', state.circSubtab !== 'LOANS');
+    $('circ-returns-wrap').classList.toggle('hidden', state.circSubtab !== 'RETURNS');
+    $('circ-loan-filter-group').classList.toggle('hidden', state.circSubtab !== 'LOANS');
+}
+
+function renderReturnsTable() {
+    if (!isStaff() && !isMember()) return;
+
+    const returns = Array.isArray(state.returnsCache) ? state.returnsCache : [];
+    const q = ($('circ-search-input')?.value || '').trim().toLowerCase();
+    const filtered = returns.filter((r) => {
+        if (isMember() && r.peminjaman?.id_anggota !== state.auth.user.id_anggota) return false;
+        if (q) {
+            const matched = [r.id_pengembalian, r.id_peminjaman, r.peminjaman?.id_anggota, r.peminjaman?.anggota?.nama]
+                .some((v) => String(v || '').toLowerCase().includes(q));
+            if (!matched) return false;
+        }
+        return true;
+    });
+
+    const countEl = $('circ-loans-count');
+    if (countEl && state.circSubtab === 'RETURNS') {
+        countEl.textContent = `${filtered.length} pengembalian`;
+    }
 
     const tbody = $('circ-returns-tbody');
     if (filtered.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="u-center u-muted">Belum ada riwayat pengembalian.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="u-center u-muted">Belum ada riwayat pengembalian</td></tr>';
         return;
     }
 
@@ -578,7 +662,7 @@ async function refreshReturnsTable() {
                 <td class="mono u-bold">${escapeHtml(r.id_pengembalian)}</td>
                 <td><span class="mono">${escapeHtml(r.id_peminjaman)}</span> • ${escapeHtml(r.peminjaman?.anggota?.nama || '—')}</td>
                 <td class="mono">${escapeHtml(r.tgl_kembali)}</td>
-                <td class="mono">${Number(r.hari_terlambat)} hari</td>
+                <td class="mono num-col">${Number(r.hari_terlambat)} hari</td>
                 <td>${itemsHtml}</td>
                 <td>${dendaHtml}</td>
             </tr>
@@ -586,73 +670,135 @@ async function refreshReturnsTable() {
     }).join('');
 }
 
+async function refreshCirculationView() {
+    const authed = isStaff() || isMember();
+    if (!authed) {
+        state.loansAllCache = null;
+        state.returnsCache = null;
+        state.loansCache = [];
+        $('circ-toolbar').classList.add('hidden');
+        $('circ-loans-wrap').classList.add('hidden');
+        $('circ-returns-wrap').classList.add('hidden');
+        $('circ-guest-lock').classList.remove('hidden');
+        await refreshDashboardMetrics();
+        return;
+    }
+
+    $('circ-guest-lock').classList.add('hidden');
+    syncCirculationSubtabUI();
+
+    const reqToken = window.SmartDB.sessionToken;
+    const tasks = [
+        refreshDashboardMetrics(),
+        window.SmartDB.getPeminjamanList({ status: 'ALL', search: '' }),
+        window.SmartDB.getPengembalianList()
+    ];
+    if (isStaff()) {
+        tasks.push(loadCirculationFormOptions());
+    }
+    const [, allLoans, returns] = await Promise.all(tasks);
+    if ((!isStaff() && !isMember()) || window.SmartDB.sessionToken !== reqToken) return;
+
+    state.loansAllCache = Array.isArray(allLoans) ? allLoans : [];
+    state.returnsCache = Array.isArray(returns) ? returns : [];
+    renderLoansTable();
+    renderReturnsTable();
+}
+
 async function loadCirculationFormOptions() {
-    const [nextPj, nextPg, nextD, anggotaList, availInv, activeLoans, borrowedInv] = await Promise.all([
+    const [nextPj, anggotaList, availInv] = await Promise.all([
         window.SmartDB.nextId('peminjaman', 'id_peminjaman', 'PJ', 3),
-        window.SmartDB.nextId('pengembalian', 'id_pengembalian', 'PG', 3),
-        window.SmartDB.nextId('sanksi_denda', 'id_denda', 'D', 3),
         window.SmartDB.getAnggotaList(),
-        window.SmartDB.getInventarisList({ status: 'Tersedia' }),
-        window.SmartDB.getPeminjamanList({ status: 'AKTIF' }),
-        window.SmartDB.getInventarisList({ status: 'Dipinjam' })
+        window.SmartDB.getInventarisList({ status: 'Tersedia' })
     ]);
 
     $('loan-id-input').value = nextPj;
     $('next-loan-id-badge').textContent = nextPj;
-    $('return-id-input').value = nextPg;
-    $('next-return-id-badge').textContent = nextPg;
-    $('return-denda-id').value = nextD;
 
     const today = window.DateUtil.todayLocalISO();
     if (!$('loan-tgl-pinjam').value) $('loan-tgl-pinjam').value = today;
     if (!$('loan-tgl-tempo').value) $('loan-tgl-tempo').value = window.DateUtil.addDaysISO(today, 7);
-    if (!$('return-tgl-kembali').value) $('return-tgl-kembali').value = today;
 
     $('loan-member-select').innerHTML = anggotaList.map((a) =>
         `<option value="${escapeHtml(a.id_anggota)}">${escapeHtml(a.id_anggota)} — ${escapeHtml(a.nama)} (${escapeHtml(a.tipe_anggota)})</option>`
     ).join('');
 
+    const validCopyKeys = new Set(availInv.map((c) => loanCopyKey(c.id_buku, c.no_eksemplar)));
+    for (const key of state.selectedLoanCopies.keys()) {
+        if (!validCopyKeys.has(key)) state.selectedLoanCopies.delete(key);
+    }
+    state.availableCopiesCache = availInv;
+    renderAvailableCopiesList();
+}
+
+const MAX_VISIBLE_LOAN_COPIES = 100;
+let lastAvailableFilteredCount = 0;
+
+function loanCopyKey(idBuku, noEksemplar) {
+    return `${idBuku}\0${Number(noEksemplar)}`;
+}
+
+function filterAvailableCopies(copies, rawQuery) {
+    const terms = String(rawQuery || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return copies;
+    return copies.filter((c) => {
+        const haystack = `${c.id_buku} #${Number(c.no_eksemplar)} ${c.katalog_buku?.judul || ''} ${c.katalog_buku?.isbn || ''}`.toLowerCase();
+        return terms.every((term) => haystack.includes(term));
+    });
+}
+
+function updateLoanCopyMeta(filteredCount = null) {
+    const metaEl = $('loan-copy-meta');
+    if (!metaEl) return;
+    if (filteredCount !== null) lastAvailableFilteredCount = filteredCount;
+    const selectedCount = state.selectedLoanCopies.size;
+    const total = state.availableCopiesCache.length;
+    const parts = [];
+    if (total > 0) parts.push(`${lastAvailableFilteredCount} tersedia`);
+    if (selectedCount > 0) parts.push(`${selectedCount} dipilih`);
+    metaEl.textContent = parts.join(' • ');
+}
+
+function renderAvailableCopiesList() {
     const availWrap = $('loan-available-copies-list');
-    availWrap.innerHTML = availInv.length === 0
-        ? '<div class="empty-hint">Tidak ada eksemplar berstatus Tersedia.</div>'
-        : availInv.map((c) => `
+    if (!availWrap) return;
+    const rawQuery = $('loan-copy-search')?.value || '';
+    if (state.availableCopiesCache.length === 0) {
+        availWrap.innerHTML = '<div class="empty-hint">Tidak ada eksemplar berstatus Tersedia</div>';
+        updateLoanCopyMeta(0);
+        return;
+    }
+
+    const filtered = filterAvailableCopies(state.availableCopiesCache, rawQuery);
+    if (filtered.length === 0) {
+        availWrap.innerHTML = `<div class="empty-hint">Tidak ada eksemplar yang cocok dengan "${escapeHtml(rawQuery.trim())}"</div>`;
+        updateLoanCopyMeta(0);
+        return;
+    }
+
+    const visible = filtered.slice(0, MAX_VISIBLE_LOAN_COPIES);
+    let html = visible.map((c) => {
+        const isChecked = state.selectedLoanCopies.has(loanCopyKey(c.id_buku, c.no_eksemplar));
+        return `
             <label class="copy-check-label">
-                <input type="checkbox" class="chk-borrow-copy" data-id-buku="${escapeHtml(c.id_buku)}" data-no="${Number(c.no_eksemplar)}" />
+                <input type="checkbox" class="chk-borrow-copy" data-id-buku="${escapeHtml(c.id_buku)}" data-no="${Number(c.no_eksemplar)}"${isChecked ? ' checked' : ''} />
                 <span class="mono u-bold">${escapeHtml(c.id_buku)} #${Number(c.no_eksemplar)}</span>
                 <span>${escapeHtml(c.katalog_buku?.judul || '')}</span>
             </label>
-        `).join('');
+        `;
+    }).join('');
 
-    const retLoanSel = $('return-loan-select');
-    retLoanSel.innerHTML = activeLoans.length === 0
-        ? '<option value="">Tidak ada peminjaman aktif</option>'
-        : activeLoans.map((l) =>
-            `<option value="${escapeHtml(l.id_peminjaman)}" data-tempo="${escapeHtml(l.tgl_jatuh_tempo)}">${escapeHtml(l.id_peminjaman)} — ${escapeHtml(l.anggota?.nama || l.id_anggota)} (Tempo: ${escapeHtml(l.tgl_jatuh_tempo)})</option>`
-        ).join('');
+    if (filtered.length > MAX_VISIBLE_LOAN_COPIES) {
+        html += `<div class="empty-hint">Menampilkan ${MAX_VISIBLE_LOAN_COPIES} dari ${filtered.length} eksemplar. Ketik judul atau ID untuk mempersempit hasil.</div>`;
+    }
 
-    const borWrap = $('return-borrowed-copies-list');
-    borWrap.innerHTML = borrowedInv.length === 0
-        ? '<div class="empty-hint">Tidak ada eksemplar berstatus Dipinjam.</div>'
-        : borrowedInv.map((c) => `
-            <div class="copy-item-row">
-                <label class="copy-check-label">
-                    <input type="checkbox" class="chk-return-copy" data-id-buku="${escapeHtml(c.id_buku)}" data-no="${Number(c.no_eksemplar)}" />
-                    <span class="mono u-bold">${escapeHtml(c.id_buku)} #${Number(c.no_eksemplar)}</span>
-                    <span>${escapeHtml(c.katalog_buku?.judul || '')}</span>
-                </label>
-                <select class="select ret-copy-cond ret-cond-select" data-key="${escapeHtml(c.id_buku)}#${Number(c.no_eksemplar)}" aria-label="Kondisi fisik buku ${escapeHtml(c.id_buku)}">
-                    <option value="Baik">Baik</option>
-                    <option value="Rusak">Rusak</option>
-                    <option value="Hilang">Hilang</option>
-                </select>
-            </div>
-        `).join('');
-
-    recomputeLateDays();
+    availWrap.innerHTML = html;
+    updateLoanCopyMeta(filtered.length);
 }
 
 function recomputeLateDays() {
     const sel = $('return-loan-select');
+    if (!sel) return;
     const opt = sel.options[sel.selectedIndex];
     const tempo = opt?.dataset?.tempo;
     const tglKembali = $('return-tgl-kembali').value;
@@ -667,10 +813,148 @@ function recomputeLateDays() {
     }
 }
 
-function selectLoanForReturn(idPeminjaman) {
-    $('return-loan-select').value = idPeminjaman;
-    recomputeLateDays();
-    $('return-loan-select').scrollIntoView({ behavior: 'smooth', block: 'center' });
+async function openReturnModal(idPeminjaman) {
+    if (!isStaff()) return;
+    try {
+        const [nextPg, nextD, activeLoans, borrowedInv] = await Promise.all([
+            window.SmartDB.nextId('pengembalian', 'id_pengembalian', 'PG', 3),
+            window.SmartDB.nextId('sanksi_denda', 'id_denda', 'D', 3),
+            window.SmartDB.getPeminjamanList({ status: 'AKTIF' }),
+            window.SmartDB.getInventarisList({ status: 'Dipinjam' })
+        ]);
+
+        if (activeLoans.length === 0) {
+            showToast('Tidak ada transaksi peminjaman aktif', 'info');
+            return;
+        }
+
+        const today = window.DateUtil.todayLocalISO();
+        const loanOptionsHtml = activeLoans.map((l) =>
+            `<option value="${escapeHtml(l.id_peminjaman)}" data-tempo="${escapeHtml(l.tgl_jatuh_tempo)}">${escapeHtml(l.id_peminjaman)} — ${escapeHtml(l.anggota?.nama || l.id_anggota)} (Tempo: ${escapeHtml(l.tgl_jatuh_tempo)})</option>`
+        ).join('');
+
+        const borrowedCopiesHtml = borrowedInv.length === 0
+            ? '<div class="empty-hint">Tidak ada eksemplar berstatus Dipinjam</div>'
+            : borrowedInv.map((c) => `
+                <div class="copy-item-row">
+                    <label class="copy-check-label">
+                        <input type="checkbox" class="chk-return-copy" data-id-buku="${escapeHtml(c.id_buku)}" data-no="${Number(c.no_eksemplar)}" />
+                        <span class="mono u-bold">${escapeHtml(c.id_buku)} #${Number(c.no_eksemplar)}</span>
+                        <span>${escapeHtml(c.katalog_buku?.judul || '')}</span>
+                    </label>
+                    <select class="select ret-copy-cond ret-cond-select" data-key="${escapeHtml(c.id_buku)}#${Number(c.no_eksemplar)}" aria-label="Kondisi fisik buku ${escapeHtml(c.id_buku)}">
+                        <option value="Baik">Baik</option>
+                        <option value="Rusak">Rusak</option>
+                        <option value="Hilang">Hilang</option>
+                    </select>
+                </div>
+            `).join('');
+
+        openModal('Proses Pengembalian & Denda', `
+            <form id="form-new-return">
+                <div class="form-grid-2">
+                    <div class="field-group">
+                        <label class="field-label" for="return-id-input">ID Pengembalian</label>
+                        <input type="text" id="return-id-input" class="input mono" value="${escapeHtml(nextPg)}" required maxlength="10" />
+                    </div>
+                    <div class="field-group">
+                        <label class="field-label" for="return-loan-select">Transaksi Peminjaman Aktif</label>
+                        <select id="return-loan-select" class="select" required>${loanOptionsHtml}</select>
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div class="field-group">
+                        <label class="field-label" for="return-tgl-kembali">Tanggal Kembali</label>
+                        <input type="date" id="return-tgl-kembali" class="input mono" value="${escapeHtml(today)}" required />
+                    </div>
+                    <div class="field-group">
+                        <label class="field-label" for="return-hari-terlambat">Hari Terlambat (Otomatis)</label>
+                        <input type="number" id="return-hari-terlambat" class="input mono" min="0" value="0" required />
+                    </div>
+                </div>
+                <div class="field-group">
+                    <span class="field-label">Eksemplar yang dikembalikan</span>
+                    <div id="return-borrowed-copies-list" class="copy-checklist">${borrowedCopiesHtml}</div>
+                </div>
+                <div class="panel-section">
+                    <label class="copy-check-label u-bold">
+                        <input type="checkbox" id="return-apply-fine-chk" />
+                        <span>Catat sanksi / denda</span>
+                    </label>
+                    <div id="return-fine-fields" class="hidden u-mt-sm">
+                        <div class="form-grid-2">
+                            <input type="text" id="return-denda-id" class="input mono" value="${escapeHtml(nextD)}" placeholder="ID Denda (D006)" maxlength="10" aria-label="ID Denda" />
+                            <input type="number" id="return-denda-jumlah" class="input mono" min="0" step="500" value="0" placeholder="Nominal Rp" aria-label="Nominal Denda" />
+                        </div>
+                        <input type="text" id="return-denda-jenis" class="input u-mt-sm" placeholder="Jenis Sanksi (misal: Keterlambatan 3 Hari)" maxlength="30" aria-label="Jenis Sanksi" />
+                    </div>
+                </div>
+                <button type="submit" class="btn btn-primary u-full">Selesaikan Pengembalian</button>
+            </form>
+        `);
+
+        const retLoanSel = $('return-loan-select');
+        if (idPeminjaman && activeLoans.some((l) => l.id_peminjaman === idPeminjaman)) {
+            retLoanSel.value = idPeminjaman;
+        }
+        retLoanSel.onchange = recomputeLateDays;
+        $('return-tgl-kembali').onchange = recomputeLateDays;
+        $('return-apply-fine-chk').onchange = () => {
+            $('return-fine-fields').classList.toggle('hidden', !$('return-apply-fine-chk').checked);
+        };
+        recomputeLateDays();
+
+        const formNewReturn = $('form-new-return');
+        formNewReturn.onsubmit = (e) => {
+            e.preventDefault();
+            if (!isStaff()) return;
+            const selectedLoanId = retLoanSel.value;
+            if (!selectedLoanId) {
+                showToast('Tidak ada transaksi peminjaman aktif yang dipilih', 'error');
+                return;
+            }
+            const items = Array.from(document.querySelectorAll('.chk-return-copy:checked')).map((el) => {
+                const key = `${el.dataset.idBuku}#${el.dataset.no}`;
+                const condEl = document.querySelector(`.ret-copy-cond[data-key="${CSS.escape(key)}"]`);
+                return {
+                    id_buku: el.dataset.idBuku,
+                    no_eksemplar: Number(el.dataset.no),
+                    kondisi_fisik: condEl ? condEl.value : 'Baik'
+                };
+            });
+            if (items.length === 0) {
+                showToast('Pilih minimal 1 eksemplar yang dikembalikan', 'error');
+                return;
+            }
+            const applyFine = $('return-apply-fine-chk').checked;
+            const denda = applyFine ? {
+                id_denda: $('return-denda-id').value.trim(),
+                jenis_sanksi: $('return-denda-jenis').value.trim() || 'Denda Keterlambatan',
+                jumlah_denda: Number($('return-denda-jumlah').value || 0),
+                status_pembayaran: 'Belum Lunas'
+            } : null;
+
+            withSubmitLock(formNewReturn, async () => {
+                try {
+                    await window.SmartDB.processPengembalian({
+                        id_pengembalian: $('return-id-input').value.trim(),
+                        id_peminjaman: selectedLoanId,
+                        tgl_kembali: $('return-tgl-kembali').value,
+                        hari_terlambat: Number($('return-hari-terlambat').value || 0),
+                        items,
+                        denda
+                    });
+                    closeModal();
+                    showToast('Pengembalian dan detail buku tersimpan', 'success');
+                    await refreshCirculationView();
+                } catch (err) {
+                    showToast(err.message, 'error');
+                }
+            });
+        };
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
 }
 
 // ==================== TAB 2: KATALOG, KATEGORI & INVENTARIS ====================
@@ -689,28 +973,30 @@ async function refreshCatalogView() {
         idKategori: filterSel.value
     });
 
+    const catCountEl = $('catalog-count');
+    if (catCountEl) catCountEl.textContent = `${rows.length} judul`;
+
     const tbody = $('catalog-tbody');
     if (rows.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="u-center u-muted">Belum ada judul buku ditemukan.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="u-center u-muted">Belum ada judul buku ditemukan</td></tr>';
         return;
     }
 
     tbody.innerHTML = rows.map((b) => `
         <tr>
             <td class="mono u-bold">${escapeHtml(b.id_buku)}</td>
-            <td>
-                <strong>${escapeHtml(b.judul)}</strong>
-                <div class="mono cell-sub">ISBN: ${escapeHtml(b.isbn)}</div>
+            <td><strong>${escapeHtml(b.judul)}</strong></td>
+            <td>${escapeHtml(b.penerbit || '—')}</td>
+            <td>${escapeHtml(b.nama_kategori)}</td>
+            <td class="mono num-col">
+                <span class="stock-meter">
+                    <span class="stock-dot ${b.stok_tersedia > 0 ? 'stock-dot-ok' : 'stock-dot-warn'}" aria-hidden="true"></span>
+                    <span>${Number(b.stok_tersedia)} / ${Number(b.stok_total)}</span>
+                </span>
             </td>
-            <td>${escapeHtml(b.penerbit || '—')}<div class="mono cell-sub">${escapeHtml(b.tahun_terbit || '—')}</div></td>
-            <td>${escapeHtml(b.nama_kategori)}<div class="cell-sub">${escapeHtml(b.lokasi_rak || '—')}</div></td>
-            <td class="mono">
-                <span class="badge ${b.stok_tersedia > 0 ? 'badge-ok' : 'badge-warn'}">${Number(b.stok_tersedia)} / ${Number(b.stok_total)}</span>
-                ${b.stok_dipinjam > 0 ? `<span class="cell-sub u-ml-xs">(${Number(b.stok_dipinjam)} dipinjam)</span>` : ''}
-            </td>
-            <td>
+            <td class="act-col">
                 <div class="action-group">
-                    <button type="button" class="btn btn-sm btn-soft-blue" data-action="open-inventaris" data-id="${escapeHtml(b.id_buku)}" data-title="${escapeHtml(b.judul)}">Eksemplar</button>
+                    <button type="button" class="btn btn-sm" data-action="open-inventaris" data-id="${escapeHtml(b.id_buku)}" data-title="${escapeHtml(b.judul)}">Eksemplar</button>
                     ${isStaff() ? `
                         <button type="button" class="btn btn-sm" data-action="edit-katalog" data-id="${escapeHtml(b.id_buku)}">Edit</button>
                         <button type="button" class="btn btn-sm btn-danger-outline" data-action="delete-katalog" data-id="${escapeHtml(b.id_buku)}" data-title="${escapeHtml(b.judul)}">Hapus</button>
@@ -726,14 +1012,14 @@ async function openInventarisDrawer(idBuku, judul) {
         const copies = await window.SmartDB.getInventarisList({ idBuku });
         const addBtnHtml = isStaff() ? `
             <div class="drawer-toolbar">
-                <span class="cell-sub">Komposisi fisik dari <code>katalog_buku</code></span>
+                <span class="cell-sub">Daftar eksemplar fisik</span>
                 <button type="button" class="btn btn-sm btn-primary" id="btn-drawer-add-copy">+ Tambah Eksemplar</button>
             </div>` : '';
 
         const listHtml = copies.length === 0
-            ? '<div class="notice-box">Belum ada eksemplar fisik terdaftar.</div>'
+            ? '<div class="notice-box">Belum ada eksemplar fisik terdaftar</div>'
             : `<div class="sheet"><div class="table-wrap"><table class="data-table">
-                <thead><tr><th>No</th><th>Ketersediaan</th><th>Kondisi</th>${isStaff() ? '<th>Aksi</th>' : ''}</tr></thead>
+                <thead><tr><th>No</th><th>Ketersediaan</th><th>Kondisi</th>${isStaff() ? '<th class="act-col">Aksi</th>' : ''}</tr></thead>
                 <tbody>
                     ${copies.map((c) => `
                         <tr>
@@ -741,7 +1027,7 @@ async function openInventarisDrawer(idBuku, judul) {
                             <td>${statusBadge(c.status_ketersediaan)}</td>
                             <td>${statusBadge(c.kondisi_fisik)}</td>
                             ${isStaff() ? `
-                                <td>
+                                <td class="act-col">
                                     <div class="action-group">
                                         <button type="button" class="btn btn-sm" data-action="edit-copy" data-id="${escapeHtml(c.id_buku)}" data-no="${Number(c.no_eksemplar)}" data-avail="${escapeHtml(c.status_ketersediaan)}" data-cond="${escapeHtml(c.kondisi_fisik)}">Ubah</button>
                                         <button type="button" class="btn btn-sm btn-danger-outline" data-action="delete-copy" data-id="${escapeHtml(c.id_buku)}" data-no="${Number(c.no_eksemplar)}" data-title="${escapeHtml(judul)}">Hapus</button>
@@ -759,7 +1045,7 @@ async function openInventarisDrawer(idBuku, judul) {
             addBtn.onclick = async () => {
                 try {
                     await window.SmartDB.addInventarisCopy({ id_buku: idBuku });
-                    showToast('Eksemplar baru ditambahkan.', 'success');
+                    showToast('Eksemplar baru ditambahkan', 'success');
                     await openInventarisDrawer(idBuku, judul);
                     await refreshCatalogView();
                 } catch (err) {
@@ -809,7 +1095,7 @@ function openEditCopyModal(idBuku, noEksemplar, statusAvail, kondisi) {
                     kondisi_fisik: $('copy-cond-sel').value
                 });
                 closeModal();
-                showToast('Status eksemplar diperbarui.', 'success');
+                showToast('Status eksemplar diperbarui', 'success');
                 await refreshCatalogView();
                 closeDrawer();
             } catch (err) {
@@ -820,10 +1106,14 @@ function openEditCopyModal(idBuku, noEksemplar, statusAvail, kondisi) {
 }
 
 async function handleDeleteCopy(idBuku, noEksemplar, judul) {
-    if (!confirm(`Hapus eksemplar ${idBuku} #${noEksemplar}?`)) return;
+    const ok = await confirmAction({
+        title: 'Hapus Eksemplar',
+        message: `Hapus eksemplar ${idBuku} #${noEksemplar}?`
+    });
+    if (!ok) return;
     try {
         await window.SmartDB.deleteInventarisCopy(idBuku, noEksemplar);
-        showToast('Eksemplar dihapus.', 'success');
+        showToast('Eksemplar dihapus', 'success');
         await openInventarisDrawer(idBuku, judul);
         await refreshCatalogView();
     } catch (err) {
@@ -899,7 +1189,7 @@ async function openKatalogModal(editId = null) {
                     id_kategori: $('kat-kategori').value
                 }, isEdit, isEdit ? 0 : Number($('kat-eksemplar').value));
                 closeModal();
-                showToast(isEdit ? 'Katalog diperbarui.' : 'Judul buku dan eksemplar ditambahkan.', 'success');
+                showToast(isEdit ? 'Katalog diperbarui' : 'Judul buku dan eksemplar ditambahkan', 'success');
                 await refreshCatalogView();
             } catch (err) {
                 showToast(err.message, 'error');
@@ -909,10 +1199,14 @@ async function openKatalogModal(editId = null) {
 }
 
 async function handleDeleteKatalog(idBuku, judul) {
-    if (!confirm(`Hapus "${judul}" (${idBuku})? Seluruh eksemplar inventaris yang belum pernah dikembalikan akan ikut terhapus (CASCADE).`)) return;
+    const ok = await confirmAction({
+        title: 'Hapus Judul Buku',
+        message: `Hapus "${judul}" (${idBuku}) beserta seluruh eksemplar yang belum pernah dipinjam?`
+    });
+    if (!ok) return;
     try {
         await window.SmartDB.deleteKatalog(idBuku);
-        showToast('Judul buku dihapus.', 'success');
+        showToast('Judul buku dihapus', 'success');
         await refreshCatalogView();
     } catch (err) {
         showToast(err.message, 'error');
@@ -936,14 +1230,14 @@ async function openCategoriesModal() {
         </form>
         <div class="sheet"><div class="table-wrap">
             <table class="data-table">
-                <thead><tr><th>ID</th><th>Nama Kategori</th><th>Lokasi Rak</th><th>Aksi</th></tr></thead>
+                <thead><tr><th>ID</th><th>Nama Kategori</th><th>Lokasi Rak</th><th class="act-col">Aksi</th></tr></thead>
                 <tbody>
                     ${cats.map((c) => `
                         <tr>
                             <td class="mono">${escapeHtml(c.id_kategori)}</td>
                             <td>${escapeHtml(c.nama_kategori)}</td>
                             <td>${escapeHtml(c.lokasi_rak || '—')}</td>
-                            <td><button type="button" class="btn btn-sm btn-danger-outline" data-action="delete-kategori" data-id="${escapeHtml(c.id_kategori)}">Hapus</button></td>
+                            <td class="act-col"><button type="button" class="btn btn-sm btn-danger-outline" data-action="delete-kategori" data-id="${escapeHtml(c.id_kategori)}">Hapus</button></td>
                         </tr>
                     `).join('')}
                 </tbody>
@@ -961,7 +1255,7 @@ async function openCategoriesModal() {
                     nama_kategori: $('new-kat-nama').value.trim(),
                     lokasi_rak: $('new-kat-rak').value.trim() || null
                 }, false);
-                showToast('Kategori ditambahkan.', 'success');
+                showToast('Kategori ditambahkan', 'success');
                 await openCategoriesModal();
                 await refreshCatalogView();
             } catch (err) {
@@ -974,7 +1268,7 @@ async function openCategoriesModal() {
 async function handleDeleteKategori(idKategori) {
     try {
         await window.SmartDB.deleteKategori(idKategori);
-        showToast('Kategori dihapus.', 'success');
+        showToast('Kategori dihapus', 'success');
         await openCategoriesModal();
         await refreshCatalogView();
     } catch (err) {
@@ -1024,9 +1318,12 @@ async function refreshMembersView() {
         rows = rows.filter((r) => r.id_anggota === state.auth.user.id_anggota);
     }
 
+    const memCountEl = $('members-count');
+    if (memCountEl) memCountEl.textContent = `${rows.length} anggota`;
+
     const tbody = $('members-tbody');
     if (rows.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="u-center u-muted">Data anggota tidak ditemukan.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="u-center u-muted">Data anggota tidak ditemukan</td></tr>';
         return;
     }
 
@@ -1038,7 +1335,7 @@ async function refreshMembersView() {
             <td class="mono">${escapeHtml(m.nisn || m.nip || '—')}</td>
             <td>${m.tipe_anggota === 'Siswa' ? `Kelas ${escapeHtml(m.kelas)} (${escapeHtml(m.tahun_angkatan)})` : escapeHtml(m.unit_kerja_mata_pelajaran || '—')}</td>
             <td class="mono">${escapeHtml(m.tgl_bergabung)}</td>
-            <td>
+            <td class="act-col">
                 ${isStaff() ? `
                     <div class="action-group">
                         <button type="button" class="btn btn-sm" data-action="edit-member" data-id="${escapeHtml(m.id_anggota)}">Edit</button>
@@ -1053,6 +1350,8 @@ async function refreshMembersView() {
 async function refreshStafTable() {
     const rows = await window.SmartDB.getStafList();
     state.stafCache = rows;
+    const memCountEl = $('members-count');
+    if (memCountEl) memCountEl.textContent = `${rows.length} staf`;
     const byId = Object.fromEntries(rows.map((s) => [s.id_staf, s]));
     const tbody = $('staf-tbody');
 
@@ -1065,7 +1364,7 @@ async function refreshStafTable() {
                 <td>${escapeHtml(s.jabatan)}</td>
                 <td class="mono">${escapeHtml(s.username)}</td>
                 <td>${sup ? escapeHtml(`${sup.id_staf} — ${sup.username}`) : supLabel}</td>
-                <td>
+                <td class="act-col">
                     ${isHeadLibrarian() ? `
                         <div class="action-group">
                             <button type="button" class="btn btn-sm" data-action="edit-staf" data-id="${escapeHtml(s.id_staf)}">Edit</button>
@@ -1096,7 +1395,7 @@ async function openMemberModal(editId = null) {
                     <input type="text" id="mem-id" class="input mono" value="${escapeHtml(nextId)}" ${isEdit ? 'readonly' : 'required'} maxlength="10" />
                 </div>
                 <div class="field-group">
-                    <label class="field-label" for="mem-tipe">Spesialisasi (Disjoint)</label>
+                    <label class="field-label" for="mem-tipe">Tipe Anggota</label>
                     <select id="mem-tipe" class="select" ${isEdit ? 'disabled' : ''}>
                         <option value="Siswa">Siswa</option>
                         <option value="Guru/Karyawan">Guru / Karyawan</option>
@@ -1175,11 +1474,11 @@ async function openMemberModal(editId = null) {
         const nisnVal = $('mem-nisn').value.trim();
         const nipVal = $('mem-nip').value.trim();
         if (tipe === 'Siswa' && !/^\d{10}$/.test(nisnVal)) {
-            showToast('NISN harus tepat 10 digit angka.', 'error');
+            showToast('NISN harus tepat 10 digit angka', 'error');
             return;
         }
         if (tipe === 'Guru/Karyawan' && !/^\d{18}$/.test(nipVal)) {
-            showToast('NIP harus tepat 18 digit angka.', 'error');
+            showToast('NIP harus tepat 18 digit angka', 'error');
             return;
         }
 
@@ -1209,7 +1508,7 @@ async function openMemberModal(editId = null) {
                     await window.SmartDB.createAnggotaLengkap({ base, tipe, detail });
                 }
                 closeModal();
-                showToast(isEdit ? 'Data anggota diperbarui.' : 'Anggota baru ditambahkan.', 'success');
+                showToast(isEdit ? 'Data anggota diperbarui' : 'Anggota baru ditambahkan', 'success');
                 await refreshMembersView();
             } catch (err) {
                 showToast(err.message, 'error');
@@ -1219,10 +1518,14 @@ async function openMemberModal(editId = null) {
 }
 
 async function handleDeleteMember(idAnggota, nama) {
-    if (!confirm(`Hapus anggota "${nama}" (${idAnggota})?`)) return;
+    const ok = await confirmAction({
+        title: 'Hapus Anggota',
+        message: `Hapus anggota "${nama}" (${idAnggota})?`
+    });
+    if (!ok) return;
     try {
         await window.SmartDB.deleteAnggota(idAnggota);
-        showToast('Anggota dihapus.', 'success');
+        showToast('Anggota dihapus', 'success');
         await refreshMembersView();
     } catch (err) {
         showToast(err.message, 'error');
@@ -1257,7 +1560,7 @@ async function openStafModal(editId = null) {
                     <input type="password" id="staf-pass" class="input" ${isEdit ? '' : 'required'} minlength="8" placeholder="${isEdit ? 'Kosongkan jika tetap' : 'Minimal 8 karakter'}" />
                 </div>
                 <div class="field-group">
-                    <label class="field-label" for="staf-sup">Supervisor (Relasi Rekursif)</label>
+                    <label class="field-label" for="staf-sup">Supervisor</label>
                     <select id="staf-sup" class="select">
                         <option value="">(Tidak Ada / Kepala Perpustakaan)</option>
                         ${list.filter((s) => s.id_staf !== editId).map((s) => `<option value="${escapeHtml(s.id_staf)}">${escapeHtml(s.id_staf)} — ${escapeHtml(s.jabatan)}</option>`).join('')}
@@ -1274,7 +1577,7 @@ async function openStafModal(editId = null) {
         e.preventDefault();
         const passwordVal = $('staf-pass').value;
         if (passwordVal && passwordVal.length < 8) {
-            showToast('Password staf minimal 8 karakter.', 'error');
+            showToast('Password staf minimal 8 karakter', 'error');
             return;
         }
         withSubmitLock(form, async () => {
@@ -1287,7 +1590,7 @@ async function openStafModal(editId = null) {
                     id_supervisor: $('staf-sup').value || null
                 }, isEdit);
                 closeModal();
-                showToast(isEdit ? 'Data staf diperbarui.' : 'Staf baru ditambahkan.', 'success');
+                showToast(isEdit ? 'Data staf diperbarui' : 'Staf baru ditambahkan', 'success');
                 await refreshStafTable();
             } catch (err) {
                 showToast(err.message, 'error');
@@ -1297,10 +1600,14 @@ async function openStafModal(editId = null) {
 }
 
 async function handleDeleteStaf(idStaf) {
-    if (!confirm(`Hapus staf ${idStaf}?`)) return;
+    const ok = await confirmAction({
+        title: 'Hapus Staf',
+        message: `Hapus staf ${idStaf}?`
+    });
+    if (!ok) return;
     try {
         await window.SmartDB.deleteStaf(idStaf);
-        showToast('Staf dihapus.', 'success');
+        showToast('Staf dihapus', 'success');
         await refreshStafTable();
     } catch (err) {
         showToast(err.message, 'error');
@@ -1308,32 +1615,20 @@ async function handleDeleteStaf(idStaf) {
 }
 
 // ==================== TAB 4: SANKSI & DENDA ====================
-async function refreshFinesView() {
-    await refreshDashboardMetrics();
+function renderFinesTable() {
+    if (!isStaff() && !isMember()) return;
 
-    if (!isStaff() && !isMember()) {
-        $('fines-toolbar').classList.add('hidden');
-        $('fines-table-wrap').classList.add('hidden');
-        $('fines-guest-lock').classList.remove('hidden');
-        return;
-    }
-
-    $('fines-guest-lock').classList.add('hidden');
-    $('fines-toolbar').classList.remove('hidden');
-    $('fines-table-wrap').classList.remove('hidden');
-
-    const scopedMemberId = isMember() ? state.auth.user.id_anggota : null;
-    const rows = await window.SmartDB.getDendaList({
-        statusFilter: state.fineFilter,
-        idAnggota: scopedMemberId
-    });
+    const allRows = Array.isArray(state.finesCache) ? state.finesCache : [];
+    const rows = state.fineFilter === 'ALL'
+        ? allRows
+        : allRows.filter((d) => d.status_pembayaran === state.fineFilter);
 
     const totalNominal = rows.reduce((s, r) => s + Number(r.jumlah_denda || 0), 0);
     $('fines-summary-text').textContent = `${rows.length} catatan • Total ${formatRupiah(totalNominal)}`;
 
     const tbody = $('fines-tbody');
     if (rows.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="u-center u-muted">Tidak ada data sanksi atau denda.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="u-center u-muted">Tidak ada data sanksi atau denda</td></tr>';
         return;
     }
 
@@ -1343,31 +1638,144 @@ async function refreshFinesView() {
             <td><strong>${escapeHtml(d.nama_anggota)}</strong><div class="mono cell-sub">${escapeHtml(d.id_anggota)}</div></td>
             <td class="mono">${escapeHtml(d.id_peminjaman)} / ${escapeHtml(d.id_pengembalian)}</td>
             <td>${escapeHtml(d.jenis_sanksi)}</td>
-            <td class="mono u-bold">${formatRupiah(d.jumlah_denda)}</td>
+            <td class="mono num-col u-bold">${formatRupiah(d.jumlah_denda)}</td>
             <td>
                 ${statusBadge(d.status_pembayaran)}
                 ${d.tgl_bayar ? `<div class="mono cell-sub">${escapeHtml(d.tgl_bayar)}</div>` : ''}
             </td>
-            <td>
-                ${isStaff() && d.status_pembayaran === 'Belum Lunas'
-                    ? `<button type="button" class="btn btn-sm btn-primary" data-action="pay-fine" data-id="${escapeHtml(d.id_denda)}">Tandai Lunas</button>`
-                    : '—'}
+            <td class="act-col">
+                ${isStaff() ? `
+                    <div class="action-group">
+                        ${d.status_pembayaran === 'Belum Lunas'
+                            ? `<button type="button" class="btn btn-sm btn-primary" data-action="pay-fine" data-id="${escapeHtml(d.id_denda)}">Tandai Lunas</button>`
+                            : ''}
+                        <button type="button" class="btn btn-sm" data-action="edit-fine" data-id="${escapeHtml(d.id_denda)}">Edit</button>
+                    </div>
+                ` : '—'}
             </td>
         </tr>
     `).join('');
 }
 
+async function refreshFinesView() {
+    if (!isStaff() && !isMember()) {
+        state.finesCache = null;
+        $('fines-toolbar').classList.add('hidden');
+        $('fines-table-wrap').classList.add('hidden');
+        $('fines-guest-lock').classList.remove('hidden');
+        await refreshDashboardMetrics();
+        return;
+    }
+
+    $('fines-guest-lock').classList.add('hidden');
+    $('fines-toolbar').classList.remove('hidden');
+    $('fines-table-wrap').classList.remove('hidden');
+
+    const reqToken = window.SmartDB.sessionToken;
+    const [, rows] = await Promise.all([
+        refreshDashboardMetrics(),
+        window.SmartDB.getDendaList({ statusFilter: 'ALL' })
+    ]);
+    if ((!isStaff() && !isMember()) || window.SmartDB.sessionToken !== reqToken) return;
+
+    state.finesCache = Array.isArray(rows) ? rows : [];
+    renderFinesTable();
+}
+
 async function handlePayFine(idDenda) {
     try {
         await window.SmartDB.bayarDenda(idDenda);
-        showToast(`Denda ${idDenda} ditandai Lunas.`, 'success');
+        state.returnsCache = null;
+        showToast(`Denda ${idDenda} ditandai Lunas`, 'success');
         await refreshFinesView();
     } catch (err) {
         showToast(err.message, 'error');
     }
 }
 
-// ==================== TAB 5: MISSION OBJECTIVES & LAPORAN ====================
+function openEditFineModal(idDenda) {
+    if (!isStaff()) return;
+    const fine = (Array.isArray(state.finesCache) ? state.finesCache : []).find((d) => d.id_denda === idDenda);
+    if (!fine) {
+        showToast('Data denda tidak ditemukan', 'error');
+        return;
+    }
+
+    openModal(`Edit Denda ${fine.id_denda}`, `
+        <div class="notice-box u-mb-md">
+            <div><strong>${escapeHtml(fine.nama_anggota || '—')}</strong> <span class="mono">(${escapeHtml(fine.id_anggota || '—')})</span></div>
+            <div class="cell-sub">Ref: <span class="mono">${escapeHtml(fine.id_peminjaman)} / ${escapeHtml(fine.id_pengembalian)}</span> • ${escapeHtml(fine.jenis_sanksi || '—')}</div>
+        </div>
+        <form id="form-edit-fine">
+            <div class="field-group">
+                <label class="field-label" for="fine-edit-jumlah">Jumlah Denda (Rp)</label>
+                <input type="number" id="fine-edit-jumlah" class="input mono" min="0" step="1" value="${escapeHtml(Number(fine.jumlah_denda || 0))}" required />
+            </div>
+            <div class="form-grid-2">
+                <div class="field-group">
+                    <label class="field-label" for="fine-edit-status">Status Pembayaran</label>
+                    <select id="fine-edit-status" class="select" required>
+                        <option value="Belum Lunas">Belum Lunas</option>
+                        <option value="Lunas">Lunas</option>
+                    </select>
+                </div>
+                <div class="field-group">
+                    <label class="field-label" for="fine-edit-tgl-bayar">Tanggal Pembayaran</label>
+                    <input type="date" id="fine-edit-tgl-bayar" class="input mono" value="${escapeHtml(fine.tgl_bayar || '')}" />
+                </div>
+            </div>
+            <button type="submit" class="btn btn-primary u-full">Simpan Perubahan</button>
+        </form>
+    `);
+
+    const statusSel = $('fine-edit-status');
+    const tglInput = $('fine-edit-tgl-bayar');
+    statusSel.value = fine.status_pembayaran === 'Lunas' ? 'Lunas' : 'Belum Lunas';
+
+    const syncFineDateField = () => {
+        const isLunas = statusSel.value === 'Lunas';
+        tglInput.required = isLunas;
+        if (isLunas && !tglInput.value) {
+            tglInput.value = fine.tgl_bayar || window.DateUtil.todayLocalISO();
+        }
+    };
+    statusSel.onchange = syncFineDateField;
+    syncFineDateField();
+
+    const form = $('form-edit-fine');
+    form.onsubmit = (e) => {
+        e.preventDefault();
+        const jumlah = Number($('fine-edit-jumlah').value);
+        const status = statusSel.value;
+        const tglBayar = tglInput.value;
+        if (!Number.isFinite(jumlah) || jumlah < 0) {
+            showToast('Jumlah denda tidak boleh bernilai negatif', 'error');
+            return;
+        }
+        if (status === 'Lunas' && !tglBayar) {
+            showToast('Tanggal pembayaran wajib diisi jika status Lunas', 'error');
+            return;
+        }
+        withSubmitLock(form, async () => {
+            try {
+                await window.SmartDB.updateDenda({
+                    id_denda: fine.id_denda,
+                    jumlah_denda: jumlah,
+                    status_pembayaran: status,
+                    tgl_bayar: tglBayar || null
+                });
+                state.returnsCache = null;
+                closeModal();
+                showToast(`Denda ${fine.id_denda} diperbarui`, 'success');
+                await refreshFinesView();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    };
+}
+
+// ==================== TAB 5: QUERY & LAPORAN ====================
 function renderMissionResult(title, sqlText, rows, elapsedMs) {
     $('mo-result-box').classList.remove('hidden');
     $('mo-result-title').textContent = title;
@@ -1376,28 +1784,29 @@ function renderMissionResult(title, sqlText, rows, elapsedMs) {
 
     const container = $('mo-result-table');
     if (!rows || rows.length === 0) {
-        container.innerHTML = '<div class="empty-hint u-center">Query mengembalikan 0 baris.</div>';
-        return;
+        container.innerHTML = '<div class="empty-hint u-center">Query mengembalikan 0 baris</div>';
+    } else {
+        const cols = Object.keys(rows[0]);
+        container.innerHTML = `
+            <table class="data-table">
+                <thead><tr>${cols.map((c) => `<th class="mono">${escapeHtml(c)}</th>`).join('')}</tr></thead>
+                <tbody>
+                    ${rows.map((r) => `<tr>${cols.map((c) => `<td class="mono">${escapeHtml(r[c] ?? '—')}</td>`).join('')}</tr>`).join('')}
+                </tbody>
+            </table>
+        `;
     }
-    const cols = Object.keys(rows[0]);
-    container.innerHTML = `
-        <table class="data-table">
-            <thead><tr>${cols.map((c) => `<th class="mono">${escapeHtml(c)}</th>`).join('')}</tr></thead>
-            <tbody>
-                ${rows.map((r) => `<tr>${cols.map((c) => `<td class="mono">${escapeHtml(r[c] ?? '—')}</td>`).join('')}</tr>`).join('')}
-            </tbody>
-        </table>
-    `;
+    $('mo-result-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 async function runMissionObjective(num) {
     if (num !== 2 && !isStaff() && !isMember()) {
-        showToast('Query ini mengakses data anggota/transaksi. Silakan login terlebih dahulu.', 'error');
+        showToast('Query ini mengakses data anggota dan transaksi. Masuk terlebih dahulu', 'error');
         openLoginModal();
         return;
     }
     if ((num === 1 || num === 3) && !isStaff()) {
-        showToast('Mission Objective 1 & 3 memuat data anggota sekolah dan hanya dapat dijalankan oleh Staf.', 'error');
+        showToast('Query 1 & 3 memuat data anggota sekolah dan hanya dapat dijalankan oleh Staf', 'error');
         return;
     }
 
@@ -1407,7 +1816,7 @@ async function runMissionObjective(num) {
             const q = $('mo1-input').value;
             const rows = await window.SmartDB.mission1CariAnggota(q);
             renderMissionResult(
-                'Mission Objective 1: Pencarian Anggota',
+                'Query 1: Pencarian Anggota',
                 `-- Parameter $1 = ${JSON.stringify(q)}\nSELECT a.id_anggota, a.nama, s.nisn, gk.nip\nFROM anggota a\nLEFT JOIN siswa s ON a.id_anggota = s.id_anggota\nLEFT JOIN guru_karyawan gk ON a.id_anggota = gk.id_anggota\nWHERE s.nisn = $1 OR gk.nip = $1 OR a.nama ILIKE ('%' || $1 || '%');`,
                 rows,
                 performance.now() - t0
@@ -1416,7 +1825,7 @@ async function runMissionObjective(num) {
             const q = $('mo2-input').value;
             const rows = await window.SmartDB.mission2CariBuku(q);
             renderMissionResult(
-                'Mission Objective 2: Pencarian Katalog Buku',
+                'Query 2: Pencarian Katalog Buku',
                 `-- Parameter $1 = ${JSON.stringify(q)}\nSELECT id_buku, isbn, judul, penerbit, tahun_terbit\nFROM katalog_buku\nWHERE judul ILIKE ('%' || $1 || '%')\n   OR penerbit ILIKE ('%' || $1 || '%')\n   OR isbn ILIKE ('%' || $1 || '%');`,
                 rows,
                 performance.now() - t0
@@ -1425,7 +1834,7 @@ async function runMissionObjective(num) {
             const tgl = $('mo3-input').value;
             const rows = await window.SmartDB.mission3PeminjamanTanggal(tgl);
             renderMissionResult(
-                'Mission Objective 3: Peminjaman Aktif per Tanggal Pinjam',
+                'Query 3: Peminjaman Aktif per Tanggal Pinjam',
                 `-- Parameter $1 = ${JSON.stringify(tgl)}\nSELECT id_peminjaman, id_anggota, tgl_pinjam, tgl_jatuh_tempo, status_peminjaman\nFROM peminjaman\nWHERE status_peminjaman IN ('Dipinjam', 'Terlambat')\n  AND tgl_pinjam = $1::date;`,
                 rows,
                 performance.now() - t0
@@ -1434,7 +1843,7 @@ async function runMissionObjective(num) {
             const idOrNama = isMember() ? state.auth.user.id_anggota : $('mo4-input').value;
             const rows = await window.SmartDB.mission4PeminjamanAnggota(idOrNama);
             renderMissionResult(
-                'Mission Objective 4: Peminjaman Aktif per Identitas Anggota',
+                'Query 4: Peminjaman Aktif per Identitas Anggota',
                 `-- Parameter $1 = ${JSON.stringify(idOrNama)}\nSELECT p.id_peminjaman, a.id_anggota, a.nama, p.tgl_pinjam, p.status_peminjaman\nFROM peminjaman p\nJOIN anggota a ON p.id_anggota = a.id_anggota\nWHERE p.status_peminjaman IN ('Dipinjam', 'Terlambat')\n  AND (a.id_anggota = $1 OR a.nama ILIKE ('%' || $1 || '%'));`,
                 rows,
                 performance.now() - t0
@@ -1447,7 +1856,7 @@ async function runMissionObjective(num) {
                 })
                 : await window.SmartDB.mission5DendaBelumLunas();
             renderMissionResult(
-                'Mission Objective 5: Riwayat Denda Belum Diselesaikan',
+                'Query 5: Riwayat Denda Belum Diselesaikan',
                 `SELECT sd.id_denda, a.nama, sd.jenis_sanksi, sd.jumlah_denda, sd.status_pembayaran\nFROM sanksi_denda sd\nJOIN pengembalian pg ON sd.id_pengembalian = pg.id_pengembalian\nJOIN peminjaman p ON pg.id_peminjaman = p.id_peminjaman\nJOIN anggota a ON p.id_anggota = a.id_anggota\nWHERE sd.status_pembayaran = 'Belum Lunas';`,
                 rows,
                 performance.now() - t0
@@ -1461,21 +1870,22 @@ async function runMissionObjective(num) {
 async function refreshReportsView() {
     const rep = await window.SmartDB.getLaporanStatistik();
     const isGuest = !isStaff() && !isMember();
+    const overdueCount = Number(rep.overdueCount ?? rep.overdueList?.length ?? 0);
     $('report-kas-summary').innerHTML = isGuest
         ? `<div><strong>Status Laporan Keuangan &amp; Overdue:</strong> Informasi agregat transaksi tersedia penuh setelah Staf masuk.</div>`
         : `<div><strong>Total Kas Denda Lunas:</strong> <span class="mono">${formatRupiah(rep.totalKasLunas)}</span> (${rep.lunasCount} transaksi lunas)</div>
-           <div><strong>Peminjaman Perlu Perhatian (Overdue):</strong> <span class="mono">${rep.overdueList.length}</span> transaksi</div>`;
+           <div><strong>Peminjaman Perlu Perhatian (Overdue):</strong> <span class="mono">${overdueCount}</span> transaksi</div>`;
 
     $('report-top-books').innerHTML = rep.topBooks.length === 0
-        ? '<div class="u-muted">Belum ada riwayat sirkulasi buku.</div>'
+        ? '<div class="u-muted">Belum ada riwayat sirkulasi buku</div>'
         : `<div class="table-wrap"><table class="data-table">
-            <thead><tr><th>Buku</th><th>Kategori</th><th>Sirkulasi</th></tr></thead>
+            <thead><tr><th>Buku</th><th>Kategori</th><th class="num-col">Sirkulasi</th></tr></thead>
             <tbody>
                 ${rep.topBooks.map((b) => `
                     <tr>
                         <td><strong>${escapeHtml(b.judul)}</strong> <span class="mono cell-sub">(${escapeHtml(b.id_buku)})</span></td>
                         <td>${escapeHtml(b.kategori)}</td>
-                        <td class="mono u-bold">${Number(b.jumlah_sirkulasi)}x</td>
+                        <td class="mono num-col u-bold">${Number(b.jumlah_sirkulasi)}x</td>
                     </tr>
                 `).join('')}
             </tbody>
@@ -1523,7 +1933,7 @@ function bindEvents() {
         if (action === 'open-login') {
             openLoginModal();
         } else if (action === 'select-loan') {
-            selectLoanForReturn(btn.dataset.id);
+            openReturnModal(btn.dataset.id);
         } else if (action === 'open-inventaris') {
             openInventarisDrawer(btn.dataset.id, btn.dataset.title);
         } else if (action === 'edit-katalog') {
@@ -1546,16 +1956,8 @@ function bindEvents() {
             handleDeleteStaf(btn.dataset.id);
         } else if (action === 'pay-fine') {
             handlePayFine(btn.dataset.id);
-        } else if (action === 'demo-staf') {
-            const userInput = $('login-staf-user');
-            const passInput = $('login-staf-pass');
-            if (userInput && passInput) {
-                userInput.value = btn.dataset.id || '';
-                passInput.value = 'dramaga2026';
-            }
-        } else if (action === 'demo-anggota') {
-            const anggotaInput = $('login-anggota-id');
-            if (anggotaInput) anggotaInput.value = btn.dataset.id || '';
+        } else if (action === 'edit-fine') {
+            openEditFineModal(btn.dataset.id);
         }
     });
 
@@ -1568,7 +1970,22 @@ function bindEvents() {
         btn.onclick = () => {
             state.circSubtab = btn.dataset.circSubtab;
             document.querySelectorAll('[data-circ-subtab]').forEach((b) => b.classList.toggle('active', b === btn));
-            refreshCirculationView();
+            if (!isStaff() && !isMember()) return;
+            $('circ-guest-lock').classList.add('hidden');
+            syncCirculationSubtabUI();
+            if (state.circSubtab === 'LOANS') {
+                if (state.loansAllCache === null) {
+                    refreshCirculationView().catch((err) => showToast(err.message, 'error'));
+                } else {
+                    renderLoansTable();
+                }
+            } else {
+                if (state.returnsCache === null) {
+                    refreshCirculationView().catch((err) => showToast(err.message, 'error'));
+                } else {
+                    renderReturnsTable();
+                }
+            }
         };
     });
 
@@ -1576,11 +1993,29 @@ function bindEvents() {
         btn.onclick = () => {
             state.loanFilter = btn.dataset.loanFilter;
             document.querySelectorAll('[data-loan-filter]').forEach((b) => b.classList.toggle('active', b === btn));
-            refreshCirculationView();
+            if (state.loansAllCache === null) {
+                refreshCirculationView().catch((err) => showToast(err.message, 'error'));
+            } else {
+                renderLoansTable();
+            }
         };
     });
 
-    $('circ-search-input').oninput = debounce(() => refreshCirculationView(), 250);
+    $('circ-search-input').oninput = () => {
+        if (state.circSubtab === 'LOANS') {
+            if (state.loansAllCache === null) {
+                refreshCirculationView().catch((err) => showToast(err.message, 'error'));
+            } else {
+                renderLoansTable();
+            }
+        } else {
+            if (state.returnsCache === null) {
+                refreshCirculationView().catch((err) => showToast(err.message, 'error'));
+            } else {
+                renderReturnsTable();
+            }
+        }
+    };
     $('catalog-search-input').oninput = debounce(() => refreshCatalogView(), 250);
     $('catalog-kategori-filter').onchange = () => refreshCatalogView();
     $('member-type-filter').onchange = () => refreshMembersView();
@@ -1598,7 +2033,11 @@ function bindEvents() {
         btn.onclick = () => {
             state.fineFilter = btn.dataset.fineFilter;
             document.querySelectorAll('[data-fine-filter]').forEach((b) => b.classList.toggle('active', b === btn));
-            refreshFinesView();
+            if (state.finesCache === null) {
+                refreshFinesView().catch((err) => showToast(err.message, 'error'));
+            } else {
+                renderFinesTable();
+            }
         };
     });
 
@@ -1608,6 +2047,30 @@ function bindEvents() {
     $('btn-open-add-staf').onclick = () => openStafModal(null);
 
     // Form Peminjaman Baru
+    const loanCopySearch = $('loan-copy-search');
+    if (loanCopySearch) {
+        loanCopySearch.oninput = debounce(renderAvailableCopiesList, 120);
+        loanCopySearch.onkeydown = (e) => {
+            if (e.key === 'Enter') e.preventDefault();
+        };
+    }
+    const loanAvailList = $('loan-available-copies-list');
+    if (loanAvailList) {
+        loanAvailList.onchange = (e) => {
+            const chk = e.target;
+            if (!chk || !chk.classList || !chk.classList.contains('chk-borrow-copy')) return;
+            const idBuku = chk.dataset.idBuku;
+            const noEksemplar = Number(chk.dataset.no);
+            const key = loanCopyKey(idBuku, noEksemplar);
+            if (chk.checked) {
+                state.selectedLoanCopies.set(key, { id_buku: idBuku, no_eksemplar: noEksemplar });
+            } else {
+                state.selectedLoanCopies.delete(key);
+            }
+            updateLoanCopyMeta();
+        };
+    }
+
     const formNewLoan = $('form-new-loan');
     formNewLoan.onsubmit = (e) => {
         e.preventDefault();
@@ -1615,15 +2078,12 @@ function bindEvents() {
         const tglPinjam = $('loan-tgl-pinjam').value;
         const tglTempo = $('loan-tgl-tempo').value;
         if (!tglPinjam || !tglTempo || tglTempo < tglPinjam) {
-            showToast('Tanggal jatuh tempo tidak boleh lebih awal dari tanggal pinjam.', 'error');
+            showToast('Tanggal jatuh tempo tidak boleh lebih awal dari tanggal pinjam', 'error');
             return;
         }
-        const selectedCopies = Array.from(document.querySelectorAll('.chk-borrow-copy:checked')).map((el) => ({
-            id_buku: el.dataset.idBuku,
-            no_eksemplar: Number(el.dataset.no)
-        }));
+        const selectedCopies = Array.from(state.selectedLoanCopies.values());
         if (selectedCopies.length === 0) {
-            showToast('Pilih minimal 1 eksemplar buku yang tersedia.', 'error');
+            showToast('Pilih minimal 1 eksemplar buku yang tersedia', 'error');
             return;
         }
         withSubmitLock(formNewLoan, async () => {
@@ -1636,7 +2096,9 @@ function bindEvents() {
                     id_staf: state.auth.user.id_staf,
                     copies: selectedCopies
                 });
-                showToast('Transaksi peminjaman tercatat.', 'success');
+                state.selectedLoanCopies.clear();
+                if (loanCopySearch) loanCopySearch.value = '';
+                showToast('Transaksi peminjaman tercatat', 'success');
                 await refreshCirculationView();
             } catch (err) {
                 showToast(err.message, 'error');
@@ -1644,69 +2106,36 @@ function bindEvents() {
         });
     };
 
-    // Form Pengembalian
-    $('return-loan-select').onchange = recomputeLateDays;
-    $('return-tgl-kembali').onchange = recomputeLateDays;
-    $('return-apply-fine-chk').onchange = () => {
-        $('return-fine-fields').classList.toggle('hidden', !$('return-apply-fine-chk').checked);
-    };
-
-    const formNewReturn = $('form-new-return');
-    formNewReturn.onsubmit = (e) => {
-        e.preventDefault();
-        if (!isStaff()) return;
-        const idPeminjaman = $('return-loan-select').value;
-        if (!idPeminjaman) {
-            showToast('Tidak ada transaksi peminjaman aktif yang dipilih.', 'error');
-            return;
-        }
-        const items = Array.from(document.querySelectorAll('.chk-return-copy:checked')).map((el) => {
-            const key = `${el.dataset.idBuku}#${el.dataset.no}`;
-            const condEl = document.querySelector(`.ret-copy-cond[data-key="${CSS.escape(key)}"]`);
-            return {
-                id_buku: el.dataset.idBuku,
-                no_eksemplar: Number(el.dataset.no),
-                kondisi_fisik: condEl ? condEl.value : 'Baik'
-            };
-        });
-        if (items.length === 0) {
-            showToast('Pilih minimal 1 eksemplar yang dikembalikan.', 'error');
-            return;
-        }
-        const applyFine = $('return-apply-fine-chk').checked;
-        const denda = applyFine ? {
-            id_denda: $('return-denda-id').value.trim(),
-            jenis_sanksi: $('return-denda-jenis').value.trim() || 'Denda Keterlambatan',
-            jumlah_denda: Number($('return-denda-jumlah').value || 0),
-            status_pembayaran: 'Belum Lunas'
-        } : null;
-
-        withSubmitLock(formNewReturn, async () => {
-            try {
-                await window.SmartDB.processPengembalian({
-                    id_pengembalian: $('return-id-input').value.trim(),
-                    id_peminjaman: idPeminjaman,
-                    tgl_kembali: $('return-tgl-kembali').value,
-                    hari_terlambat: Number($('return-hari-terlambat').value || 0),
-                    items,
-                    denda
-                });
-                $('return-apply-fine-chk').checked = false;
-                $('return-fine-fields').classList.add('hidden');
-                showToast('Pengembalian & detail buku tersimpan.', 'success');
-                await refreshCirculationView();
-            } catch (err) {
-                showToast(err.message, 'error');
-            }
-        });
-    };
-
-    // Mission Objectives
+    // Query Interaktif
     $('btn-run-mo1').onclick = () => runMissionObjective(1);
     $('btn-run-mo2').onclick = () => runMissionObjective(2);
     $('btn-run-mo3').onclick = () => runMissionObjective(3);
     $('btn-run-mo4').onclick = () => runMissionObjective(4);
     $('btn-run-mo5').onclick = () => runMissionObjective(5);
+    [1, 2, 3, 4].forEach((n) => {
+        const input = $(`mo${n}-input`);
+        if (input) {
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    runMissionObjective(n);
+                }
+            });
+        }
+    });
+    const copyMoSqlBtn = $('btn-copy-mo-sql');
+    if (copyMoSqlBtn) {
+        copyMoSqlBtn.onclick = async () => {
+            const sql = $('mo-sql-preview')?.textContent || '';
+            if (!sql) return;
+            try {
+                await navigator.clipboard.writeText(sql);
+                showToast('Query SQL disalin ke clipboard', 'success');
+            } catch (_) {
+                showToast('Gagal menyalin SQL ke clipboard', 'error');
+            }
+        };
+    }
     $('btn-refresh-reports').onclick = () => refreshReportsView();
 
     // Schema setup helper buttons
@@ -1715,10 +2144,10 @@ function bindEvents() {
             const status = await window.SmartDB.checkSchema();
             updateConnectionStatus(status);
             if (status.schemaReady) {
-                showToast('11 tabel terdeteksi! Memuat data...', 'success');
+                showToast('11 tabel terdeteksi, memuat data...', 'success');
                 await refreshAll();
             } else {
-                showToast('Tabel belum ditemukan di Supabase.', 'error');
+                showToast('Tabel belum ditemukan di Supabase', 'error');
             }
         } catch (err) {
             showToast(err.message, 'error');
@@ -1731,9 +2160,9 @@ function bindEvents() {
             if (!res.ok) throw new Error('HTTP ' + res.status);
             const sqlText = await res.text();
             await navigator.clipboard.writeText(sqlText);
-            showToast('Isi database/schema.sql disalin ke clipboard! Tempel di SQL Editor Supabase.', 'success');
+            showToast('Isi database/schema.sql disalin ke clipboard', 'success');
         } catch (_) {
-            showToast('Buka file database/schema.sql di folder proyek, lalu salin isinya ke SQL Editor Supabase.', 'info');
+            showToast('Salin isi database/schema.sql ke SQL Editor Supabase', 'info');
         }
     };
 }
@@ -1766,6 +2195,13 @@ async function refreshAll() {
 
 document.addEventListener('DOMContentLoaded', async () => {
     initTheme();
+    window.SmartDB.onSessionExpired = () => {
+        saveSession(null);
+        syncRoleUI();
+        if (state.activeTab === 'circulation' || state.activeTab === 'members' || state.activeTab === 'fines') {
+            switchTab('catalog');
+        }
+    };
     loadSession();
     state.activeTab = state.auth ? 'circulation' : 'catalog';
     bindEvents();

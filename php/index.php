@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 declare(strict_types=1);
 
 $cspPolicy = "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://rntjeqcmamlzqpmmcmxi.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';";
@@ -9,7 +9,7 @@ header('X-Frame-Options: SAMEORIGIN');
 header('Referrer-Policy: no-referrer');
 header("Content-Security-Policy: {$cspPolicy}");
 
-$assetBase = '.';
+$assetBase = '..';
 $pageTitle = 'Smart Library — SMP Negeri 1 Dramaga';
 ?>
 <!DOCTYPE html>
@@ -20,6 +20,7 @@ $pageTitle = 'Smart Library — SMP Negeri 1 Dramaga';
     <meta http-equiv="Content-Security-Policy" content="<?= htmlspecialchars($cspPolicy, ENT_QUOTES, 'UTF-8') ?>" />
     <meta name="referrer" content="no-referrer" />
     <title><?= htmlspecialchars($pageTitle, ENT_QUOTES, 'UTF-8') ?></title>
+    <link rel="icon" type="image/png" href="<?= $assetBase ?>/assets/img/logo-smpn1-dramaga.png" />
     <link rel="stylesheet" href="<?= $assetBase ?>/css/styles.css" />
 </head>
 <body data-schema-url="<?= $assetBase ?>/database/schema.sql">
